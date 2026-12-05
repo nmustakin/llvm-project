@@ -84,7 +84,7 @@ Error RecordReplayTy::init(uint64_t MemSize, void *VAddr) {
   // that no other process records into it or compacts it at the same time.
   // Take it before recording anything, so that a refused recording leaves the
   // directory unchanged.
-  if (isRecording() && UseBlockStore) {
+  if (isRecording() && (UseBlockStore || CompressInput)) {
     SmallString<128> LockPath(OutputDirectory.string());
     sys::path::append(LockPath, RecordReplayBlockLockName);
     if (sys::fs::openFileForReadWrite(LockPath, BlockLockFD,
@@ -335,8 +335,10 @@ Error NativeRecordReplayTy::recordPrologueImpl(const KernelInfoTy &Kernel,
   if (isRecording()) {
     SmallString<128> SnapshotFilename =
         getFilename(Instance, FileTy::PrologueSnapshot);
-    if (auto Err = UseBlockStore
-                       ? recordSnapshotBlocks(SnapshotFilename, Snapshot.get())
+    if (auto Err = UseBlockStore || CompressInput
+                       ? recordSnapshotBlocks(SnapshotFilename, Snapshot.get(),
+                                              /*Dedup=*/UseBlockStore,
+                                              CompressInput)
                        : recordSnapshot(SnapshotFilename, Snapshot.get()))
       return Err;
 
@@ -374,7 +376,8 @@ Error NativeRecordReplayTy::recordEpilogueImpl(const KernelInfoTy &Kernel,
     SmallString<128> SnapshotFilename =
         getFilename(Instance, FileTy::EpilogueSnapshot);
     if (auto Err = recordSnapshotDiff(SnapshotFilename, Instance,
-                                      isRecording() && CompressOutput))
+                                      isRecording() && CompressOutput,
+                                      /*Full=*/isRecording() && !DiffOutput))
       return Err;
   }
 
@@ -614,7 +617,8 @@ Error NativeRecordReplayTy::openBlockStore() {
 }
 
 Error NativeRecordReplayTy::recordSnapshotBlocks(StringRef Filename,
-                                                 const MemoryBuffer *Snapshot) {
+                                                 const MemoryBuffer *Snapshot,
+                                                 bool Dedup, bool Compress) {
   constexpr uint64_t BlockSize = RecordReplayBlockSize;
   static const char ZeroBlock[BlockSize] = {};
   ArrayRef<uint8_t> Data;
@@ -633,23 +637,20 @@ Error NativeRecordReplayTy::recordSnapshotBlocks(StringRef Filename,
     for (uint64_t I = 0; I < NumBlocks; ++I) {
       ArrayRef<uint8_t> Block = Data.slice(
           I * BlockSize, std::min(BlockSize, Data.size() - I * BlockSize));
-      if (!std::memcmp(Block.data(), ZeroBlock, Block.size())) {
+      if (Dedup && !std::memcmp(Block.data(), ZeroBlock, Block.size())) {
         Blocks[I] = {/*Offset=*/0, /*StoredSize=*/0, RecordReplayBlockZero,
                      /*HashHigh=*/0, /*HashLow=*/0};
         continue;
       }
 
-      // Store each distinct block content once.
-      XXH128_hash_t Hash = xxh3_128bits(Block.data(), Block.size());
-      auto [It, Inserted] = StoredBlocks.try_emplace({Hash.high64, Hash.low64});
-      if (Inserted) {
+      auto StoreBlock = [&](uint64_t HashHigh, uint64_t HashLow) {
         ArrayRef<uint8_t> Stored = Block;
         uint32_t Codec = RecordReplayBlockRaw;
         Compressed.clear();
-        if (compression::zstd::isAvailable()) {
+        if (Compress && compression::zstd::isAvailable()) {
           compression::zstd::compress(Block, Compressed, /*Level=*/3);
           Codec = RecordReplayBlockZstd;
-        } else if (compression::zlib::isAvailable()) {
+        } else if (Compress && compression::zlib::isAvailable()) {
           compression::zlib::compress(Block, Compressed);
           Codec = RecordReplayBlockZlib;
         }
@@ -658,12 +659,28 @@ Error NativeRecordReplayTy::recordSnapshotBlocks(StringRef Filename,
         else
           Codec = RecordReplayBlockRaw;
 
-        It->second = {BlockStoreSize, static_cast<uint32_t>(Stored.size()),
-                      Codec, Hash.high64, Hash.low64};
+        RecordReplayBlockTy Entry = {BlockStoreSize,
+                                     static_cast<uint32_t>(Stored.size()),
+                                     Codec, HashHigh, HashLow};
         BlockStore->write(reinterpret_cast<const char *>(Stored.data()),
                           Stored.size());
         BlockStoreSize += Stored.size();
+        return Entry;
+      };
+
+      // Without deduplication, store every block on its own. Its hash is still
+      // recorded, since a compaction and a later recording into the directory
+      // identify the stored blocks by it.
+      XXH128_hash_t Hash = xxh3_128bits(Block.data(), Block.size());
+      if (!Dedup) {
+        Blocks[I] = StoreBlock(Hash.high64, Hash.low64);
+        continue;
       }
+
+      // Store each distinct block content once.
+      auto [It, Inserted] = StoredBlocks.try_emplace({Hash.high64, Hash.low64});
+      if (Inserted)
+        It->second = StoreBlock(Hash.high64, Hash.low64);
       Blocks[I] = It->second;
     }
 
@@ -733,7 +750,8 @@ Error NativeRecordReplayTy::retrieveSnapshotChunks(
 }
 
 Error NativeRecordReplayTy::writeSnapshotDiff(raw_pwrite_stream &OS,
-                                              const InstanceTy &Instance) {
+                                              const InstanceTy &Instance,
+                                              bool Full) {
   // Another thread may be allocating memory. The size can only increase.
   AllocationLock.lock();
   uint64_t OutputSize = CurrentSize;
@@ -748,6 +766,11 @@ Error NativeRecordReplayTy::writeSnapshotDiff(raw_pwrite_stream &OS,
   Header.InputSize = InputSize;
   Header.OutputSize = OutputSize;
   OS.write(reinterpret_cast<const char *>(&Header), sizeof(Header));
+
+  // A full diff treats every byte as changed, so that it has a single region.
+  // The header keeps the input size, which a verification checks.
+  if (Full)
+    InputSize = 0;
 
   // The region being written, if any, and the end of its bytes written so far.
   // Its descriptor is written once its size is known, at the file position
@@ -827,7 +850,7 @@ Error NativeRecordReplayTy::writeSnapshotDiff(raw_pwrite_stream &OS,
 
 Error NativeRecordReplayTy::recordSnapshotDiff(StringRef Filename,
                                                const InstanceTy &Instance,
-                                               bool Compress) {
+                                               bool Compress, bool Full) {
   auto SaveError = [] {
     return Plugin::error(ErrorCode::HOST_IO, "saving memory snapshot file");
   };
@@ -837,7 +860,7 @@ Error NativeRecordReplayTy::recordSnapshotDiff(StringRef Filename,
     raw_fd_ostream OS(Filename, EC);
     if (EC)
       return SaveError();
-    if (auto Err = writeSnapshotDiff(OS, Instance))
+    if (auto Err = writeSnapshotDiff(OS, Instance, Full))
       return Err;
     OS.close();
     if (OS.has_error()) {
@@ -850,7 +873,7 @@ Error NativeRecordReplayTy::recordSnapshotDiff(StringRef Filename,
   // Build the diff in memory and compress it as a whole.
   SmallVector<char, 0> Diff;
   raw_svector_ostream DiffOS(Diff);
-  if (auto Err = writeSnapshotDiff(DiffOS, Instance))
+  if (auto Err = writeSnapshotDiff(DiffOS, Instance, Full))
     return Err;
 
   RecordReplayDiffCompressedHeaderTy Header;

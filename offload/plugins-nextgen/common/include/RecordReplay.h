@@ -165,6 +165,18 @@ protected:
   /// (LIBOMPTARGET_RECORD_COMPRESS_OUTPUT).
   bool CompressOutput = true;
 
+  /// Whether the record output snapshots are stored as a diff against the
+  /// input snapshot (LIBOMPTARGET_RECORD_OUTPUT_DIFF). If not, an output
+  /// snapshot is a diff with a single region covering the whole memory.
+  bool DiffOutput = true;
+
+  /// Whether the record input snapshots are stored compressed
+  /// (LIBOMPTARGET_RECORD_COMPRESS_INPUT, by default whether the block store
+  /// is used). Without the block store, a
+  /// compressed input snapshot is stored in the block format with each block
+  /// stored on its own, neither deduplicated nor elided if zero.
+  bool CompressInput = true;
+
   /// The block store file shared by the input snapshots, its generation and
   /// size, the stored block of each distinct block content, by its 128-bit
   /// hash, and the descriptor of the locked lock file of the directory.
@@ -263,6 +275,15 @@ public:
     BoolEnvar OMPX_RecordCompressOutput("LIBOMPTARGET_RECORD_COMPRESS_OUTPUT",
                                         true);
     CompressOutput = OMPX_RecordCompressOutput;
+    BoolEnvar OMPX_RecordOutputDiff("LIBOMPTARGET_RECORD_OUTPUT_DIFF", true);
+    DiffOutput = OMPX_RecordOutputDiff;
+    // Unless set, input compression follows the block store, so that disabling
+    // the block store records full input snapshots as before.
+    BoolEnvar OMPX_RecordCompressInput("LIBOMPTARGET_RECORD_COMPRESS_INPUT",
+                                       true);
+    CompressInput = OMPX_RecordCompressInput.isPresent()
+                        ? bool(OMPX_RecordCompressInput)
+                        : UseBlockStore;
   }
 
   virtual ~RecordReplayTy() = default;
@@ -418,8 +439,11 @@ private:
   Error openBlockStore();
 
   /// Record a memory snapshot to a file as a list of blocks, adding the blocks
-  /// not stored yet to the block store.
-  Error recordSnapshotBlocks(StringRef Filename, const MemoryBuffer *Snapshot);
+  /// not stored yet to the block store. Without \p Dedup, every block is
+  /// stored, including the zero blocks. Without \p Compress, the blocks are
+  /// stored uncompressed.
+  Error recordSnapshotBlocks(StringRef Filename, const MemoryBuffer *Snapshot,
+                             bool Dedup, bool Compress);
 
   /// Retrieve the first \p Size bytes of the device memory in chunks, to bound
   /// the host memory usage, and call \p Callback with each chunk and its
@@ -430,14 +454,17 @@ private:
           Callback);
 
   /// Write the device memory currently in use to \p OS, as a diff against the
-  /// input snapshot of \p Instance.
-  Error writeSnapshotDiff(raw_pwrite_stream &OS, const InstanceTy &Instance);
+  /// input snapshot of \p Instance. With \p Full, the diff has a single region
+  /// covering the whole memory.
+  Error writeSnapshotDiff(raw_pwrite_stream &OS, const InstanceTy &Instance,
+                          bool Full);
 
   /// Record the device memory currently in use to a file, as a diff against
   /// the input snapshot of \p Instance, compressed if \p Compress is set and
-  /// compression makes it smaller.
+  /// compression makes it smaller. With \p Full, the diff has a single region
+  /// covering the whole memory.
   Error recordSnapshotDiff(StringRef Filename, const InstanceTy &Instance,
-                           bool Compress);
+                           bool Compress, bool Full);
 
   /// Compare the device memory currently in use with the expected output of
   /// the replay of \p Instance, and store the result in its replay outcome.
