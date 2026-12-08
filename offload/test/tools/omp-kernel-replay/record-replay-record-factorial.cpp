@@ -50,6 +50,21 @@
 // RUN: sh -c 'test $(cat %t.d1b0c0/*.record_output | wc -c) -lt $(cat %t.d0b0c0/*.record_output | wc -c)'
 // RUN: ls %t.d0b0c1/*.record_output | xargs -I {} sh -c 'head -c 8 {} | grep -q OMPRRDZ1'
 // RUN: ls %t.d0b0c1/*.record_output | xargs -I {} sh -c 'test $(wc -c < {}) -lt 1048576'
+// Whole outputs in the block format, in the store of the inputs, without the
+// output diff (o): the outputs are block lists, their blocks deduplicated
+// against the inputs, and they verify, also relocated and after compaction.
+// RUN: rm -rf %t.d0b1c0o %t.d0b1c1o
+// RUN: mkdir -p %t.d0b1c0o %t.d0b1c1o
+// RUN: env LIBOMPTARGET_RECORD=1 LIBOMPTARGET_RECORD_OUTPUT_DIFF=0 LIBOMPTARGET_RECORD_OUTPUT_BLOCKS=1 LIBOMPTARGET_RECORD_BLOCK_STORE=1 LIBOMPTARGET_RECORD_COMPRESS_INPUT=0 LIBOMPTARGET_RECORD_COMPRESS_OUTPUT=0 LIBOMPTARGET_RECORD_MEMSIZE=536870912 LIBOMPTARGET_RECORD_DIR=%t.d0b1c0o %libomptarget-run-generic 2>&1 | %fcheck-generic
+// RUN: env LIBOMPTARGET_RECORD=1 LIBOMPTARGET_RECORD_OUTPUT_DIFF=0 LIBOMPTARGET_RECORD_OUTPUT_BLOCKS=1 LIBOMPTARGET_RECORD_BLOCK_STORE=1 LIBOMPTARGET_RECORD_COMPRESS_INPUT=1 LIBOMPTARGET_RECORD_COMPRESS_OUTPUT=1 LIBOMPTARGET_RECORD_MEMSIZE=536870912 LIBOMPTARGET_RECORD_DIR=%t.d0b1c1o %libomptarget-run-generic 2>&1 | %fcheck-generic
+// RUN: ls %t.d0b1c0o/*.record_output | xargs -I {} sh -c 'head -c 8 {} | grep -q OMPRRBL2'
+// RUN: ls %t.d0b1c0o/*.record_output | xargs -I {} sh -c 'test $(wc -c < {}) -lt 16384'
+// RUN: sh -c 'test $(wc -c < %t.d0b1c0o/record_blocks.0.store) -lt 1048576'
+// RUN: ls %t.d0b1c0o/*.json | xargs -I {} %omp-kernel-replay --verify {} | FileCheck --check-prefix=VERIFY %s
+// RUN: ls %t.d0b1c1o/*.json | xargs -I {} %omp-kernel-replay --verify {} | FileCheck --check-prefix=VERIFY %s
+// RUN: ls %t.d0b1c1o/*.json | xargs -I {} %omp-kernel-replay --verify --relocate {} | FileCheck --check-prefix=VERIFY %s
+// RUN: %omp-kernel-replay --compact-store %t.d0b1c1o
+// RUN: ls %t.d0b1c1o/*.json | xargs -I {} %omp-kernel-replay --verify {} | FileCheck --check-prefix=VERIFY %s
 // clang-format on
 
 // REQUIRES: gpu

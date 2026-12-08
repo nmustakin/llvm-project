@@ -84,7 +84,7 @@ Error RecordReplayTy::init(uint64_t MemSize, void *VAddr) {
   // that no other process records into it or compacts it at the same time.
   // Take it before recording anything, so that a refused recording leaves the
   // directory unchanged.
-  if (isRecording() && (UseBlockStore || CompressInput)) {
+  if (isRecording() && (UseBlockStore || CompressInput || BlockOutput)) {
     SmallString<128> LockPath(OutputDirectory.string());
     sys::path::append(LockPath, RecordReplayBlockLockName);
     if (sys::fs::openFileForReadWrite(LockPath, BlockLockFD,
@@ -372,7 +372,23 @@ Error NativeRecordReplayTy::recordEpilogueImpl(const KernelInfoTy &Kernel,
     if (auto Err = verifySnapshot(Instance))
       return Err;
 
-  if (SaveOutput) {
+  if (SaveOutput && isRecording() && BlockOutput) {
+    // The whole output in the block format, sharing the store of the inputs.
+    SmallString<128> SnapshotFilename =
+        getFilename(Instance, FileTy::EpilogueSnapshot);
+    auto SnapshotOrErr = retrieveSnapshot();
+    if (!SnapshotOrErr)
+      return SnapshotOrErr.takeError();
+    StringRef Output((*SnapshotOrErr)->getBufferStart(),
+                     (*SnapshotOrErr)->getBufferSize());
+    Instance.NumUnknownOutputPointers =
+        countUnknownPointers(Output.data(), Output.size(), /*Offset=*/0,
+                             Instance.PointerOffsets, Output.size());
+    if (auto Err = recordSnapshotBlocks(SnapshotFilename, SnapshotOrErr->get(),
+                                        /*Dedup=*/UseBlockStore,
+                                        CompressOutput))
+      return Err;
+  } else if (SaveOutput) {
     SmallString<128> SnapshotFilename =
         getFilename(Instance, FileTy::EpilogueSnapshot);
     if (auto Err = recordSnapshotDiff(SnapshotFilename, Instance,
@@ -581,7 +597,8 @@ Error NativeRecordReplayTy::openBlockStore() {
   // so that recording into the directory again does not store them twice.
   for (sys::fs::directory_iterator It(Dir, EC), End; It != End && !EC;
        It.increment(EC)) {
-    if (sys::path::extension(It->path()) != ".record_input")
+    if (sys::path::extension(It->path()) != ".record_input" &&
+        sys::path::extension(It->path()) != ".record_output")
       continue;
     auto FileOrErr = MemoryBuffer::getFile(It->path(), /*IsText=*/false,
                                            /*RequiresNullTerminator=*/false);

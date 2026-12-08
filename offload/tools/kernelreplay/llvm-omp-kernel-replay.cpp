@@ -260,7 +260,8 @@ static Error compactBlockStore(StringRef Dir) {
       NewGeneration = std::max(NewGeneration, Generation + 1);
       continue;
     }
-    if (sys::path::extension(Path) != ".record_input")
+    if (sys::path::extension(Path) != ".record_input" &&
+        sys::path::extension(Path) != ".record_output")
       continue;
     auto FileOrErr = MemoryBuffer::getFile(Path, /*IsText=*/false,
                                            /*RequiresNullTerminator=*/false);
@@ -587,7 +588,8 @@ static void relocateRecordOutput(MutableArrayRef<char> Output,
 /// output are relocated the same way, so the replay can be verified against
 /// it.
 static Expected<std::unique_ptr<MemoryBuffer>>
-loadRecordOutput(StringRef Filename, const RelocationTy *Relocation) {
+loadRecordOutput(StringRef Filename, const RelocationTy *Relocation,
+                 uint64_t InputSize) {
   auto FileOrErr = MemoryBuffer::getFile(Filename, /*IsText=*/false,
                                          /*RequiresNullTerminator=*/false);
   if (!FileOrErr)
@@ -596,7 +598,32 @@ loadRecordOutput(StringRef Filename, const RelocationTy *Relocation) {
 
   std::unique_ptr<MemoryBuffer> Output;
   RecordReplayDiffCompressedHeaderTy Compressed;
-  if (File.size() >= sizeof(Compressed) &&
+  if (File.size() >= sizeof(RecordReplayBlocksHeaderTy) &&
+      !std::memcmp(File.data(), RecordReplayBlocksMagic,
+                   sizeof(RecordReplayBlocksMagic))) {
+    // A whole output in the block format: reassemble it from the block store
+    // and verify against it as a diff with a single region.
+    auto FullOrErr = loadRecordInput(Filename.str(), /*Writable=*/false);
+    if (!FullOrErr)
+      return FullOrErr.takeError();
+    StringRef Full = (*FullOrErr)->getBuffer();
+    RecordReplayDiffHeaderTy Header;
+    std::memcpy(Header.Magic, RecordReplayDiffMagic, sizeof(Header.Magic));
+    Header.InputSize = InputSize;
+    Header.OutputSize = Full.size();
+    RecordReplayDiffRegionTy Region{/*Offset=*/0, /*Size=*/Full.size()};
+    uint64_t RegionSize = Full.empty() ? 0 : sizeof(Region);
+    std::unique_ptr<WritableMemoryBuffer> Diff =
+        WritableMemoryBuffer::getNewUninitMemBuffer(sizeof(Header) +
+                                                    RegionSize + Full.size());
+    if (!Diff)
+      return createErr("failed to allocate the kernel record output");
+    char *Dst = Diff->getBufferStart();
+    std::memcpy(Dst, &Header, sizeof(Header));
+    std::memcpy(Dst + sizeof(Header), &Region, RegionSize);
+    std::memcpy(Dst + sizeof(Header) + RegionSize, Full.data(), Full.size());
+    Output = std::move(Diff);
+  } else if (File.size() >= sizeof(Compressed) &&
       !std::memcmp(File.data(), RecordReplayDiffCompressedMagic,
                    sizeof(Compressed.Magic))) {
     std::memcpy(&Compressed, File.data(), sizeof(Compressed));
@@ -928,7 +955,8 @@ Error replayKernel() {
   if (VerifyOpt) {
     Filepath.replace_extension("record_output");
     auto RecordOutputOrErr = loadRecordOutput(
-        Filepath.string(), Relocation ? &*Relocation : nullptr);
+        Filepath.string(), Relocation ? &*Relocation : nullptr,
+        RecordInputBuffer->getBufferSize());
     if (!RecordOutputOrErr)
       return RecordOutputOrErr.takeError();
     RecordOutput = std::move(*RecordOutputOrErr);

@@ -177,6 +177,13 @@ protected:
   /// stored on its own, neither deduplicated nor elided if zero.
   bool CompressInput = true;
 
+  /// Whether the record output snapshots are stored in the block format, in
+  /// the block store of the inputs, instead of as a single-region diff
+  /// (LIBOMPTARGET_RECORD_OUTPUT_BLOCKS). It applies only without the output
+  /// diff, and the blocks are deduplicated if the block store is used and
+  /// compressed if the outputs are.
+  bool BlockOutput = false;
+
   /// The block store file shared by the input snapshots, its generation and
   /// size, the stored block of each distinct block content, by its 128-bit
   /// hash, and the descriptor of the locked lock file of the directory.
@@ -284,6 +291,9 @@ public:
     CompressInput = OMPX_RecordCompressInput.isPresent()
                         ? bool(OMPX_RecordCompressInput)
                         : UseBlockStore;
+    BoolEnvar OMPX_RecordOutputBlocks("LIBOMPTARGET_RECORD_OUTPUT_BLOCKS",
+                                      false);
+    BlockOutput = OMPX_RecordOutputBlocks && !DiffOutput;
   }
 
   virtual ~RecordReplayTy() = default;
