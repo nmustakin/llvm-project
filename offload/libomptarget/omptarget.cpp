@@ -2422,7 +2422,10 @@ int target_replay(ident_t *Loc, DeviceTy &Device, void *HostPtr,
     S.DevPtr = S.TargetTable->EntriesBegin[S.TM->Index].Address;
 
   // Initialize the device memory of each global.
-  for (int32_t I = 0; I < NumGlobals; ++I) {
+  // Launch on the memory as the previous replay left it if requested.
+  const bool SkipRestore =
+      ReplayOutcome && ReplayOutcome->SkipRestore && ReuseDeviceAlloc;
+  for (int32_t I = 0; !SkipRestore && I < NumGlobals; ++I) {
     assert(Globals[I].AuxAddr && "Global has no AuxAddr.");
     assert(Globals[I].Size && "Global has Size zero.");
 
@@ -2455,14 +2458,61 @@ int target_replay(ident_t *Loc, DeviceTy &Device, void *HostPtr,
     ReplayOutcome->InputSnapshotSize = DeviceMemorySize;
   }
 
-  // Initialize the device memory.
-  if (DeviceMemorySize) {
+  // Initialize the device memory, from the device copy of the recorded memory
+  // if there is one.
+  void **Backup = ReplayOutcome && ReplayOutcome->RestoreFromDevice
+                      ? &ReplayOutcome->ReplayDeviceBackup
+                      : nullptr;
+  if (SkipRestore) {
+    // Keep the device memory of the previous replay.
+  } else if (DeviceMemorySize && Backup && *Backup) {
+    int Ret = Device.dataExchange(*Backup, Device, TgtPtr, DeviceMemorySize,
+                                  AsyncInfo);
+    if (Ret != OFFLOAD_SUCCESS) {
+      REPORT() << "Failed to restore the device memory from its copy.";
+      return OFFLOAD_FAIL;
+    }
+  } else if (DeviceMemorySize) {
     int Ret =
         Device.submitData(TgtPtr, DeviceMemory, DeviceMemorySize, AsyncInfo);
     if (Ret != OFFLOAD_SUCCESS) {
       REPORT() << "Failed to submit data to the device memory.";
       return OFFLOAD_FAIL;
     }
+
+    // Keep a device copy of the recorded memory for the next replays.
+    if (Backup) {
+      *Backup = Device.allocReplayCopy(DeviceMemorySize);
+      if (!*Backup) {
+        REPORT() << "Failed to allocate the device copy of the recorded "
+                    "memory.";
+        return OFFLOAD_FAIL;
+      }
+      Ret = Device.dataExchange(TgtPtr, Device, *Backup, DeviceMemorySize,
+                                AsyncInfo);
+      if (Ret != OFFLOAD_SUCCESS) {
+        REPORT() << "Failed to copy the recorded memory on the device.";
+        return OFFLOAD_FAIL;
+      }
+    }
+  }
+
+  // Read the device energy counter once the work submitted so far completes.
+  auto ReadEnergy = [&]() {
+    if (!ReplayOutcome || !ReplayOutcome->ReadEnergy)
+      return OFFLOAD_SUCCESS;
+    if (Device.synchronize(AsyncInfo) != OFFLOAD_SUCCESS)
+      return OFFLOAD_FAIL;
+    ReplayOutcome->EnergyValid = Device.readReplayEnergy(
+        ReplayOutcome->EnergyMilliJoules, ReplayOutcome->ClockMHz);
+    return OFFLOAD_SUCCESS;
+  };
+
+  // Only restore the replay memory, to measure the restore's energy alone.
+  if (ReplayOutcome && ReplayOutcome->RestoreOnly) {
+    if (Device.synchronize(AsyncInfo) != OFFLOAD_SUCCESS)
+      return OFFLOAD_FAIL;
+    return ReadEnergy();
   }
 
   KernelArgsTy KernelArgs{};
@@ -2479,11 +2529,26 @@ int target_replay(ident_t *Loc, DeviceTy &Device, void *HostPtr,
   KernelArgs.Flags.StrictBlocks = true;
   KernelArgs.Flags.StrictThreads = true;
 
+  // Collect hardware metrics for this launch if requested.
+  bool Metrics = false;
+  if (ReplayOutcome && !ReplayOutcome->MetricNames.empty()) {
+    ReplayOutcome->MetricsValid = false;
+    if (Device.synchronize(AsyncInfo) != OFFLOAD_SUCCESS)
+      return OFFLOAD_FAIL;
+    Metrics = Device.beginReplayMetrics(ReplayOutcome->MetricNames);
+  }
+
   int Ret = Device.launchKernel(Symbols[0].DevPtr, TgtArgs, TgtOffsets,
                                 KernelArgs, ReplayOutcome, AsyncInfo);
   if (Ret != OFFLOAD_SUCCESS) {
     REPORT() << "Failed to launch kernel replay.";
     return OFFLOAD_FAIL;
   }
-  return OFFLOAD_SUCCESS;
+  if (Metrics) {
+    if (Device.synchronize(AsyncInfo) != OFFLOAD_SUCCESS)
+      return OFFLOAD_FAIL;
+    ReplayOutcome->MetricsValid =
+        Device.endReplayMetrics(ReplayOutcome->MetricValues);
+  }
+  return ReadEnergy();
 }

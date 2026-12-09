@@ -1329,6 +1329,43 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
     return OFFLOAD_FAIL;
   }
 
+  // A replay reuses the recorded kernel launch environment, whose reduction
+  // buffer holds one element per recorded team and ends the recorded memory.
+  // A replay with more teams would write past it, so point the launch
+  // environment, which the replay memory restore resets, at a buffer of its own
+  // outside the replay memory.
+  if (ReplayOutcome && ReplayOutcome->RecordedNumTeams &&
+      KernelLaunchInfo.ReductionDataSize && DynPtrSlot && *DynPtrSlot &&
+      *DynPtrSlot != reinterpret_cast<void *>(~uintptr_t(0)) &&
+      Config.Size.NumGroups.x > ReplayOutcome->RecordedNumTeams) {
+    RecordReplayTy *RR =
+        llvm::offload::tmp::__ol_tgt_GetRecordReplay(DeviceHandle);
+    uint64_t Size =
+        uint64_t(KernelLaunchInfo.ReductionDataSize) * Config.Size.NumGroups.x;
+    if (RR && RR->isReplaying() && Size > ReplayReductionBufferSize) {
+      if (ReplayReductionBuffer)
+        if (auto Err = RR->freeScratch(ReplayReductionBuffer))
+          consumeError(std::move(Err));
+      ReplayReductionBuffer = nullptr;
+      ReplayReductionBufferSize = 0;
+      auto AllocOrErr = RR->allocateScratch(Size);
+      if (!AllocOrErr) {
+        REPORT() << "Failure to allocate a replay reduction buffer: "
+                 << toString(AllocOrErr.takeError());
+        return OFFLOAD_FAIL;
+      }
+      ReplayReductionBuffer = *AllocOrErr;
+      ReplayReductionBufferSize = Size;
+    }
+    if (RR && RR->isReplaying()) {
+      char *KLE = static_cast<char *>(*DynPtrSlot);
+      // Ordered after the restore of the replay memory in the same queue.
+      if (submitData(KLE + offsetof(KernelLaunchEnvironmentTy, ReductionBuffer),
+                     &ReplayReductionBuffer, sizeof(void *), AsyncInfo))
+        return OFFLOAD_FAIL;
+    }
+  }
+
   INFO(OMP_INFOTYPE_PLUGIN_KERNEL, DeviceID,
        "Launching kernel %s with [%u,%u,%u] blocks and [%u,%u,%u] threads in "
        "%s mode with tripcount %" PRIu64 "\n",
@@ -1372,6 +1409,16 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
     Config.ArgSizes = PointerArgSizes.data();
   }
 
+  // When replaying, also time the kernel with device events. Timing is best
+  // effort: the replay continues without it if an event cannot be created.
+  ol_event_handle_t ReplayEvents[2] = {nullptr, nullptr};
+  if (RecordReplay && ReplayOutcome) {
+    ReplayOutcome->KernelReplayDeviceTimeNs = 0;
+    if (olCreateEvent(AsyncInfo.getQueue(), OL_EVENT_FLAGS_ENABLE_PROFILING,
+                      &ReplayEvents[0]))
+      ReplayEvents[0] = nullptr;
+  }
+
   if (auto Res = olLaunchKernel(AsyncInfo.getQueue(), DeviceHandle,
                                 KernelHandle, &Config.Size, LaunchProps,
                                 Config.NumArgs, Config.Args, Config.ArgSizes)) {
@@ -1380,10 +1427,24 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
     return OFFLOAD_FAIL;
   }
 
+  if (ReplayEvents[0] &&
+      olCreateEvent(AsyncInfo.getQueue(), OL_EVENT_FLAGS_ENABLE_PROFILING,
+                    &ReplayEvents[1]))
+    ReplayEvents[1] = nullptr;
+
   // Record the epilogue data after kernel synchronization.
   if (RecordReplay) {
     if (synchronize(AsyncInfo) != OFFLOAD_SUCCESS)
       return OFFLOAD_FAIL;
+
+    float ElapsedMs = 0.0f;
+    if (ReplayEvents[1] &&
+        !olGetEventElapsedTime(ReplayEvents[0], ReplayEvents[1], &ElapsedMs))
+      ReplayOutcome->KernelReplayDeviceTimeNs =
+          static_cast<uint64_t>(ElapsedMs * 1.0e6);
+    for (ol_event_handle_t Event : ReplayEvents)
+      if (Event && olDestroyEvent(Event))
+        REPORT() << "Failure to destroy a replay timing event.";
 
     if (auto Err = RecordReplay->recordEpilogue(Kernel, RRHandle)) {
       REPORT() << "Failure to record epilogue for kernel "
@@ -1393,6 +1454,58 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
   }
 
   return OFFLOAD_SUCCESS;
+}
+
+void *DeviceTy::allocReplayCopy(int64_t Size) {
+  RecordReplayTy *RecordReplay =
+      llvm::offload::tmp::__ol_tgt_GetRecordReplay(DeviceHandle);
+  if (!RecordReplay || !RecordReplay->isReplaying())
+    return nullptr;
+  auto AllocOrErr = RecordReplay->allocateUntracked(Size);
+  if (!AllocOrErr) {
+    REPORT() << "Failure to allocate a copy of the replay memory: "
+             << toString(AllocOrErr.takeError());
+    return nullptr;
+  }
+  return *AllocOrErr;
+}
+
+bool DeviceTy::readReplayEnergy(uint64_t &MilliJoules, uint32_t &ClockMHz) {
+  RecordReplayTy *RecordReplay =
+      llvm::offload::tmp::__ol_tgt_GetRecordReplay(DeviceHandle);
+  if (!RecordReplay || !RecordReplay->isReplaying())
+    return false;
+  if (auto Err = RecordReplay->readEnergyCounter(MilliJoules, ClockMHz)) {
+    consumeError(std::move(Err));
+    return false;
+  }
+  return true;
+}
+
+bool DeviceTy::beginReplayMetrics(std::vector<std::string> &Names) {
+  RecordReplayTy *RecordReplay =
+      llvm::offload::tmp::__ol_tgt_GetRecordReplay(DeviceHandle);
+  if (!RecordReplay || !RecordReplay->isReplaying())
+    return false;
+  if (auto Err = RecordReplay->beginMetrics(Names)) {
+    REPORT() << "Failure to start hardware metrics: "
+             << toString(std::move(Err));
+    return false;
+  }
+  return true;
+}
+
+bool DeviceTy::endReplayMetrics(std::vector<double> &Values) {
+  RecordReplayTy *RecordReplay =
+      llvm::offload::tmp::__ol_tgt_GetRecordReplay(DeviceHandle);
+  if (!RecordReplay)
+    return false;
+  if (auto Err = RecordReplay->endMetrics(Values)) {
+    REPORT() << "Failure to collect hardware metrics: "
+             << toString(std::move(Err));
+    return false;
+  }
+  return true;
 }
 
 int32_t DeviceTy::synchronize(AsyncInfoTy &AsyncInfo) {

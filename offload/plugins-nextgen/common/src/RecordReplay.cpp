@@ -198,7 +198,7 @@ Expected<void *> RecordReplayTy::allocate(uint64_t Size) {
   int64_t AlignedSize = (Size + (Alignment - 1)) & (~(Alignment - 1));
 
   std::lock_guard<std::mutex> LG(AllocationLock);
-  if (CurrentSize + AlignedSize > TotalSize)
+  if (CurrentSize + AlignedSize + UntrackedSize > TotalSize)
     return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
                          "run out of record replay memory");
   void *Alloc = (char *)StartAddr + CurrentSize;
@@ -206,7 +206,51 @@ Expected<void *> RecordReplayTy::allocate(uint64_t Size) {
   return Alloc;
 }
 
+Expected<void *> RecordReplayTy::allocateUntracked(uint64_t Size) {
+  assert(StartAddr && "Expected memory has been pre-allocated");
+  constexpr int Alignment = 16;
+  // Assume alignment is a power of 2.
+  int64_t AlignedSize = (Size + (Alignment - 1)) & (~(Alignment - 1));
+
+  std::lock_guard<std::mutex> LG(AllocationLock);
+  if (CurrentSize + UntrackedSize + AlignedSize > TotalSize)
+    return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
+                         "run out of record replay memory");
+  UntrackedSize += AlignedSize;
+  return (char *)StartAddr + TotalSize - UntrackedSize;
+}
+
 Error RecordReplayTy::deallocate(void *Ptr) { return Plugin::success(); }
+
+Expected<void *> RecordReplayTy::allocateScratch(uint64_t Size) {
+  DeviceAllocatorTy &Allocator = Device;
+  auto AllocOrErr = Allocator.allocate(Size, /*HstPtr=*/nullptr,
+                                       TARGET_ALLOC_DEVICE);
+  if (!AllocOrErr)
+    return AllocOrErr.takeError();
+  if (!*AllocOrErr)
+    return Plugin::error(ErrorCode::OUT_OF_RESOURCES,
+                         "failed to allocate replay scratch memory");
+  return *AllocOrErr;
+}
+
+Error RecordReplayTy::freeScratch(void *Ptr) {
+  DeviceAllocatorTy &Allocator = Device;
+  return Allocator.free(Ptr, TARGET_ALLOC_DEVICE);
+}
+
+Error RecordReplayTy::readEnergyCounter(uint64_t &MilliJoules,
+                                        uint32_t &ClockMHz) {
+  return Device.getEnergyCounter(MilliJoules, ClockMHz);
+}
+
+Error RecordReplayTy::beginMetrics(std::vector<std::string> &Names) {
+  return Device.beginMetrics(Names);
+}
+
+Error RecordReplayTy::endMetrics(std::vector<double> &Values) {
+  return Device.endMetrics(Values);
+}
 
 void RecordReplayTy::addPointerLocation(void *TgtPtrAddr) {
   if (!isRecording())

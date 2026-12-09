@@ -23,7 +23,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 enum TargetAllocTy : int32_t;
 
@@ -143,6 +145,9 @@ struct KernelReplayOutcomeTy {
   /// The execution time of the kernel replay in nanoseconds. This time includes
   /// the the kernel launch and synchronization time. Replay I/O is excluded.
   uint64_t KernelReplayTimeNs = 0;
+  /// The execution time of the kernel measured with device events in
+  /// nanoseconds, or zero if it could not be measured.
+  uint64_t KernelReplayDeviceTimeNs = 0;
   /// The pointer to the device memory allocation used to replay. This can be
   /// reused for future replays of the same kernel.
   void *ReplayDeviceAlloc = nullptr;
@@ -164,6 +169,37 @@ struct KernelReplayOutcomeTy {
   /// On a mismatch, the offset of the first differing byte within the replay
   /// memory.
   uint64_t MismatchOffset = 0;
+  /// Whether to keep a device copy of the recorded memory and to restore the
+  /// replay memory from it, instead of from the host, in later replays.
+  bool RestoreFromDevice = false;
+  /// The number of teams of the recorded launch, or zero if unknown. The
+  /// recorded kernel launch environment has a reduction buffer for this many
+  /// teams; a replay with more teams gets a reduction buffer of its own.
+  uint32_t RecordedNumTeams = 0;
+  /// The device copy of the recorded memory, if \p RestoreFromDevice is set.
+  void *ReplayDeviceBackup = nullptr;
+  /// Whether to launch the kernel on the device memory and globals as the
+  /// previous replay left them, without restoring the recorded inputs. Only
+  /// valid after a first replay has allocated the replay memory. Used for the
+  /// back-to-back launches of an energy measurement window, which therefore
+  /// see the outputs of earlier launches as inputs.
+  bool SkipRestore = false;
+  /// Only restore the replay memory, without launching the kernel. Used to
+  /// measure the energy of the restore alone.
+  bool RestoreOnly = false;
+  /// Read the device energy counter after the replay has completed.
+  bool ReadEnergy = false;
+  /// Whether \p EnergyMilliJoules and \p ClockMHz were read.
+  bool EnergyValid = false;
+  /// The device's cumulative energy counter after the replay, in millijoules.
+  uint64_t EnergyMilliJoules = 0;
+  /// The device's core clock after the replay, in MHz (0 if unknown).
+  uint32_t ClockMHz = 0;
+  /// Hardware metrics to collect for the replayed launch, if any, and their
+  /// values if \p MetricsValid.
+  std::vector<std::string> MetricNames;
+  std::vector<double> MetricValues;
+  bool MetricsValid = false;
 };
 }
 

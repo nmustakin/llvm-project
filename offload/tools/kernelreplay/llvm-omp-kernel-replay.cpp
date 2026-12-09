@@ -25,6 +25,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -34,6 +35,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +43,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace llvm;
@@ -106,6 +109,89 @@ static cl::opt<bool> RelocateOpt(
              "pointers that cannot be relocated."),
     cl::init(false), cl::cat(ReplayOptions));
 
+static cl::opt<std::string> BatchOpt(
+    "batch",
+    cl::desc("Replay every launch configuration listed in this file within a "
+             "single process. Each line holds '<num-teams> <num-threads>' (0 "
+             "keeps the recorded value); blank lines and lines starting with "
+             "'#' are ignored. The recorded inputs are restored before each "
+             "replay."),
+    cl::init(""), cl::cat(ReplayOptions));
+
+static cl::opt<uint32_t> WarmupMsOpt(
+    "warmup-ms",
+    cl::desc("Replay the first launch configuration repeatedly for at least "
+             "this many milliseconds before timing it, so that the device "
+             "reaches a steady clock."),
+    cl::init(0), cl::cat(ReplayOptions));
+
+static cl::opt<uint32_t> RewarmMsOpt(
+    "rewarm-ms",
+    cl::desc("With --batch, replay every later launch configuration "
+             "repeatedly for at least this many milliseconds before timing "
+             "it."),
+    cl::init(0), cl::cat(ReplayOptions));
+
+static cl::opt<uint32_t> EnergyMsOpt(
+    "energy-ms",
+    cl::desc("After timing each launch configuration, measure the kernel's "
+             "energy per launch over a window of at least this many "
+             "milliseconds. With --power-file, launch it back to back without "
+             "restoring the inputs and integrate the board power that the file "
+             "reports. Otherwise read the device energy counter (NVML on "
+             "NVIDIA GPUs) as --energy-mode says."),
+    cl::init(0), cl::cat(ReplayOptions));
+
+static cl::opt<std::string> PowerFileOpt(
+    "power-file",
+    cl::desc("A file that holds the current average board power in "
+             "microwatts, such as the power1_average file of the GPU's hwmon "
+             "directory in sysfs (for --energy-ms)."),
+    cl::init(""), cl::cat(ReplayOptions));
+
+static cl::opt<bool> RestoreFromDeviceOpt(
+    "restore-from-device",
+    cl::desc("Keep a copy of the recorded memory on the device, and restore "
+             "the replay memory from it instead of from the host after the "
+             "first replay."),
+    cl::init(false), cl::cat(ReplayOptions));
+
+static cl::opt<std::string> EnergyModeOpt(
+    "energy-mode",
+    cl::desc("How --energy-ms measures energy. 'launch' (default): launch the "
+             "kernel back to back without restoring its memory, and report the "
+             "ratio of the window's median kernel time to the timed median "
+             "(time_ratio), which flags kernels whose inputs change their "
+             "behavior. 'restore': restore the recorded state before every "
+             "launch, and subtract the energy of as many restores alone."),
+    cl::init("launch"), cl::cat(ReplayOptions));
+
+static cl::opt<std::string> MetricsOpt(
+    "metrics",
+    cl::desc("After timing each launch configuration, collect these hardware "
+             "metrics (comma-separated device metric names, or 'default') in "
+             "one more replay. On NVIDIA GPUs they are CUPTI/Perfworks metrics "
+             "collected with the nvmetrics library."),
+    cl::init(""), cl::cat(ReplayOptions));
+
+/// The metrics of --metrics=default: those of the earlier tuning studies
+/// (occupancy, branch uniformity, DRAM sectors, global and local requests), and
+/// those of kernel classification and memory-traffic analysis.
+static const char *DefaultMetrics[] = {
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    "smsp__sass_average_branch_targets_threads_uniform.pct",
+    "dram__sectors_read.sum",
+    "dram__sectors_write.sum",
+    "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+    "l1tex__t_requests_pipe_lsu_mem_global_op_st.sum",
+    "l1tex__t_requests_pipe_lsu_mem_local_op_ld.sum",
+    "l1tex__t_requests_pipe_lsu_mem_local_op_st.sum",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+    "lts__t_sector_hit_rate.pct",
+    "lts__t_sectors.sum",
+    "smsp__inst_executed.sum"};
+
 template <typename... ArgsTy>
 Error createErr(const char *ErrFmt, ArgsTy &&...Args) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(), ErrFmt,
@@ -163,6 +249,65 @@ static Error readDiffHeader(StringRef Buffer, StringRef Kind,
   if (std::memcmp(Header.Magic, RecordReplayDiffMagic, sizeof(Header.Magic)))
     return createErr("the kernel %s output file is not a memory diff",
                      Kind.data());
+  return Error::success();
+}
+
+/// A launch configuration to replay. Zero keeps the recorded value.
+struct LaunchConfigTy {
+  uint32_t NumTeams = 0;
+  uint32_t NumThreads = 0;
+};
+
+/// Read the launch configurations of a batch replay from \p Filename.
+static Error readBatchFile(const std::string &Filename,
+                           SmallVectorImpl<LaunchConfigTy> &Configs) {
+  auto BatchBufferOrErr = MemoryBuffer::getFile(Filename, /*IsText=*/true);
+  if (std::error_code EC = BatchBufferOrErr.getError())
+    return createErr("failed to read the batch file %s: %s", Filename.c_str(),
+                     EC.message().c_str());
+
+  SmallVector<StringRef> Lines;
+  (*BatchBufferOrErr)->getBuffer().split(Lines, '\n');
+  for (auto [LineNo, RawLine] : enumerate(Lines)) {
+    StringRef Line = RawLine.trim();
+    if (Line.empty() || Line.starts_with("#"))
+      continue;
+
+    SmallVector<StringRef, 2> Fields;
+    SplitString(Line, Fields);
+    LaunchConfigTy Config;
+    if (Fields.size() != 2 || Fields[0].getAsInteger(10, Config.NumTeams) ||
+        Fields[1].getAsInteger(10, Config.NumThreads))
+      return createErr("invalid batch file line %zu: expected '<num-teams> "
+                       "<num-threads>'",
+                       LineNo + 1);
+    Configs.push_back(Config);
+  }
+  if (Configs.empty())
+    return createErr("the batch file %s has no launch configurations",
+                     Filename.c_str());
+  return Error::success();
+}
+
+/// Check that a launch configuration respects the recorded teams and threads
+/// limits (min and max), unless they are zero or ignored.
+static Error checkLimits(const LaunchConfigTy &Config,
+                         ArrayRef<uint32_t> TeamsLimits,
+                         ArrayRef<uint32_t> ThreadsLimits) {
+  if (IgnoreLimitsOpt)
+    return Error::success();
+  if (TeamsLimits[0] > 0 &&
+      (Config.NumTeams < TeamsLimits[0] || Config.NumTeams > TeamsLimits[1]))
+    return createErr("number of teams (%" PRIu32
+                     ") is out of the allowed limits (min,max: %" PRIu32
+                     ",%" PRIu32 ")",
+                     Config.NumTeams, TeamsLimits[0], TeamsLimits[1]);
+  if (ThreadsLimits[0] > 0 && (Config.NumThreads < ThreadsLimits[0] ||
+                               Config.NumThreads > ThreadsLimits[1]))
+    return createErr("number of threads (%" PRIu32
+                     ") is out of the allowed limits (min,max: %" PRIu32
+                     ",%" PRIu32 ")",
+                     Config.NumThreads, ThreadsLimits[0], ThreadsLimits[1]);
   return Error::success();
 }
 
@@ -685,6 +830,70 @@ loadRecordOutput(StringRef Filename, const RelocationTy *Relocation,
 }
 
 /// Replay the kernel and return whether verification occurred.
+/// Samples the average board power from a file, such as the power1_average
+/// file of an AMD GPU in sysfs (microwatts, updated by the firmware every few
+/// milliseconds), while it is alive, and integrates it over a window.
+class PowerIntegratorTy {
+  using ClockTy = std::chrono::steady_clock;
+  std::string Path;
+  std::atomic<bool> Stop{false};
+  std::vector<std::pair<ClockTy::time_point, double>> Samples;
+  bool Ok = true;
+  std::thread Sampler;
+
+  static bool read(const std::string &Path, double &Watts) {
+    auto BufOrErr = MemoryBuffer::getFileAsStream(Path);
+    if (!BufOrErr)
+      return false;
+    uint64_t MicroWatts;
+    if ((*BufOrErr)->getBuffer().trim().getAsInteger(10, MicroWatts))
+      return false;
+    Watts = MicroWatts / 1.0e6;
+    return true;
+  }
+
+public:
+  explicit PowerIntegratorTy(std::string P) : Path(std::move(P)) {
+    Sampler = std::thread([this]() {
+      while (!Stop.load()) {
+        double W = 0;
+        if (!read(Path, W)) {
+          Ok = false;
+          return;
+        }
+        Samples.emplace_back(ClockTy::now(), W);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+  }
+  ~PowerIntegratorTy() {
+    Stop.store(true);
+    if (Sampler.joinable())
+      Sampler.join();
+  }
+
+  /// Stops sampling and integrates the power over [Begin, End] in joules,
+  /// holding each sample until the next one. Returns false if a reading
+  /// failed.
+  bool finish(ClockTy::time_point Begin, ClockTy::time_point End,
+              double &Joules) {
+    Stop.store(true);
+    Sampler.join();
+    Joules = 0;
+    if (!Ok || Samples.empty())
+      return false;
+    for (size_t I = 0; I < Samples.size(); ++I) {
+      auto From = std::max(Samples[I].first, Begin);
+      auto To = std::min(
+          I + 1 < Samples.size() ? Samples[I + 1].first : End, End);
+      if (To > From)
+        Joules += Samples[I].second *
+                  std::chrono::duration<double>(To - From).count();
+    }
+    return true;
+  }
+};
+
 Error replayKernel() {
   if (RepetitionsOpt == 0)
     return createErr("invalid number of repetitions");
@@ -732,9 +941,26 @@ Error replayKernel() {
   if (auto Err = getString(JsonObj, "Name", KernelName))
     return Err;
 
-  // If needed, adjust number of teams and threads, and the device identifier.
-  NumTeams = NumTeamsOpt > 0 ? NumTeamsOpt : NumTeams;
-  NumThreads = NumThreadsOpt > 0 ? NumThreadsOpt : NumThreads;
+  // Select the launch configurations to replay: the ones in the batch file or
+  // the one from the command line. Zero values keep the recorded ones.
+  const bool IsBatch = !BatchOpt.empty();
+  if (IsBatch && (NumTeamsOpt > 0 || NumThreadsOpt > 0))
+    return createErr("--batch cannot be combined with --num-teams or "
+                     "--num-threads");
+
+  SmallVector<LaunchConfigTy> Configs;
+  if (IsBatch) {
+    if (auto Err = readBatchFile(BatchOpt, Configs))
+      return Err;
+  } else {
+    Configs.push_back({NumTeamsOpt, NumThreadsOpt});
+  }
+  for (auto &Config : Configs) {
+    Config.NumTeams = Config.NumTeams > 0 ? Config.NumTeams : NumTeams;
+    Config.NumThreads = Config.NumThreads > 0 ? Config.NumThreads : NumThreads;
+  }
+
+  // If needed, adjust the device identifier.
   DeviceId = DeviceIdOpt >= 0 ? DeviceIdOpt : DeviceId;
 
   // Retrieve the teams and threads limits (min and max).
@@ -762,19 +988,11 @@ Error replayKernel() {
   if (bool(ThreadsLimits[0]) != bool(ThreadsLimits[1]))
     return createErr("ThreadsLimits min and max are inconsistent");
 
-  // If the limits were specified, verify the selected values are valid.
-  if (!IgnoreLimitsOpt && TeamsLimits[0] > 0 &&
-      (NumTeams < TeamsLimits[0] || NumTeams > TeamsLimits[1]))
-    return createErr("number of teams (%" PRIu32
-                     ") is out of the allowed limits (min,max: %" PRIu32
-                     ",%" PRIu32 ")",
-                     NumTeams, TeamsLimits[0], TeamsLimits[1]);
-  if (!IgnoreLimitsOpt && ThreadsLimits[0] > 0 &&
-      (NumThreads < ThreadsLimits[0] || NumThreads > ThreadsLimits[1]))
-    return createErr("number of threads (%" PRIu32
-                     ") is out of the allowed limits (min,max: %" PRIu32
-                     ",%" PRIu32 ")",
-                     NumThreads, ThreadsLimits[0], ThreadsLimits[1]);
+  // If the limits were specified, verify the selected values are valid. A batch
+  // replay checks each configuration before replaying it instead.
+  if (!IsBatch)
+    if (auto Err = checkLimits(Configs[0], TeamsLimits, ThreadsLimits))
+      return Err;
 
   // Retrieve the arguments of the kernel.
   SmallVector<void *> TgtArgs;
@@ -901,15 +1119,26 @@ Error replayKernel() {
       std::move(*RecordInputBufferOrErr);
   uint64_t InputSize = RecordInputBuffer->getBufferSize();
 
-  // A relocated replay memory only needs to hold the input snapshot.
+  // A relocated replay memory only needs to hold the input snapshot. The device
+  // copy of the recorded memory is allocated from the replay memory too, after
+  // the replayed allocation, so reserve room for it.
+  uint64_t ReplayMemorySize =
+      Pointers ? std::max<uint64_t>(InputSize, 1) : VAllocSize;
+  if (RestoreFromDeviceOpt)
+    ReplayMemorySize = alignTo(ReplayMemorySize, 16) + alignTo(InputSize, 16);
   int Rc = __tgt_activate_record_replay(
-      DeviceId, Pointers ? std::max<uint64_t>(InputSize, 1) : VAllocSize,
-      Pointers ? nullptr : VAllocAddr, /*IsRecord=*/false, SaveOutputOpt,
+      DeviceId, ReplayMemorySize, Pointers ? nullptr : VAllocAddr,
+      /*IsRecord=*/false, SaveOutputOpt,
       /*EmitReport=*/false, Directory.c_str());
   if (Rc != OMP_TGT_SUCCESS)
     return createErr("failed to activate record replay");
 
+  // The device allocation is kept in the outcome and reused by every replay;
+  // each replay restores the recorded inputs and globals before launching.
   KernelReplayOutcomeTy Outcome;
+  Outcome.RestoreFromDevice = RestoreFromDeviceOpt;
+  Outcome.RecordedNumTeams = NumTeams;
+  uint32_t NumFailed = 0;
 
   // Relocate the pointers in the input snapshot and the kernel arguments to
   // the replay memory. The first allocation is placed at its start, and it is
@@ -950,7 +1179,7 @@ Error replayKernel() {
   }
 
   // The replay compares the device memory with the record output after the
-  // last repetition, without storing the replay output.
+  // last repetition of each configuration, without storing the replay output.
   std::unique_ptr<MemoryBuffer> RecordOutput;
   if (VerifyOpt) {
     Filepath.replace_extension("record_output");
@@ -962,42 +1191,288 @@ Error replayKernel() {
     RecordOutput = std::move(*RecordOutputOrErr);
   }
 
-  // Perform the kernel replay and verification (if needed) for each repetition.
-  for (uint32_t R = 1; R <= RepetitionsOpt; ++R) {
-    if (RecordOutput && R == RepetitionsOpt) {
-      Outcome.ExpectedOutput = RecordOutput->getBufferStart();
-      Outcome.ExpectedOutputSize = RecordOutput->getBufferSize();
-    }
-    Rc = __tgt_target_kernel_replay(
+  auto Replay = [&](const LaunchConfigTy &Config, bool Verify) {
+    Outcome.ExpectedOutput = Verify ? RecordOutput->getBufferStart() : nullptr;
+    Outcome.ExpectedOutputSize = Verify ? RecordOutput->getBufferSize() : 0;
+    return __tgt_target_kernel_replay(
         /*Loc=*/nullptr, DeviceId, OffloadEntries[0].Address,
         const_cast<char *>(RecordInputBuffer->getBufferStart()),
-        R > 0 ? Outcome.ReplayDeviceAlloc : nullptr,
-        RecordInputBuffer->getBufferSize(),
+        Outcome.ReplayDeviceAlloc, RecordInputBuffer->getBufferSize(),
         NumGlobals ? &OffloadEntries[1] : nullptr, NumGlobals, TgtArgs.data(),
-        TgtArgOffsets.data(), NumArgs, NumTeams, NumThreads, SharedMemorySize,
-        LoopTripCount, &Outcome);
-    if (Rc != OMP_TGT_SUCCESS)
+        TgtArgOffsets.data(), NumArgs, Config.NumTeams, Config.NumThreads,
+        SharedMemorySize, LoopTripCount, &Outcome);
+  };
+
+  for (size_t Idx = 0; Idx < Configs.size(); ++Idx) {
+    const LaunchConfigTy &Config = Configs[Idx];
+
+    // In a batch, report a configuration error and continue with the next one.
+    auto HandleConfigError = [&](Error Err) -> Error {
+      if (!IsBatch)
+        return Err;
+      errs() << TOOL_PREFIX << " Error: configuration " << Idx << ": "
+             << toString(std::move(Err)) << "\n";
+      outs() << "||ReplayError|| index: " << Idx << "\n";
+      outs().flush();
+      ++NumFailed;
+      return Error::success();
+    };
+
+    if (IsBatch) {
+      outs() << "||ReplayConfig|| index: " << Idx
+             << " num_teams: " << Config.NumTeams
+             << " num_threads: " << Config.NumThreads << "\n";
+      if (auto Err = checkLimits(Config, TeamsLimits, ThreadsLimits)) {
+        if (auto Err2 = HandleConfigError(std::move(Err)))
+          return Err2;
+        continue;
+      }
+    }
+
+    // A failed launch may leave the device in an unknown state, so it stops a
+    // batch too.
+    auto ReplayErr = [&]() {
+      if (IsBatch)
+        return createErr("failed to replay kernel (configuration %zu)", Idx);
       return createErr("failed to replay kernel");
+    };
 
-    outs() << TOOL_PREFIX << " Replay time (" << R
-           << "): " << Outcome.KernelReplayTimeNs << " ns\n";
-  }
+    // Warm up the device with untimed replays of this configuration.
+    using ClockTy = std::chrono::steady_clock;
+    const uint32_t WarmupMs = Idx == 0 ? WarmupMsOpt : RewarmMsOpt;
+    uint64_t NumWarmupReplays = 0;
+    for (auto Start = ClockTy::now();
+         ClockTy::now() - Start < std::chrono::milliseconds(WarmupMs);
+         ++NumWarmupReplays)
+      if (Replay(Config, /*Verify=*/false) != OMP_TGT_SUCCESS)
+        return ReplayErr();
+    if (NumWarmupReplays)
+      outs() << TOOL_PREFIX << " Warm-up replays: " << NumWarmupReplays << "\n";
 
-  // Verify the replay output if requested.
-  if (VerifyOpt) {
+    // Perform the kernel replay for each repetition, and verify the last one if
+    // requested. Report the times measured with device events when every
+    // repetition has one.
     using VerificationTy = KernelReplayOutcomeTy::VerificationTy;
-    if (Outcome.Verification == VerificationTy::None)
-      return createErr("the replay device memory was not verified");
-    if (Outcome.Verification == VerificationTy::Mismatch)
-      return createErr("replay device memory failed to verify (first "
-                       "difference at offset %" PRIu64 ")",
-                       Outcome.MismatchOffset);
+    Outcome.Verification = VerificationTy::None;
+    SmallVector<uint64_t> TimesNs, DeviceTimesNs;
+    for (uint32_t R = 1; R <= RepetitionsOpt; ++R) {
+      if (Replay(Config, RecordOutput && R == RepetitionsOpt) !=
+          OMP_TGT_SUCCESS)
+        return ReplayErr();
 
-    // The verification was successful.
-    outs() << TOOL_PREFIX << " Replay done, device memory verified\n";
-  } else {
-    outs() << TOOL_PREFIX << " Replay done, verification skipped\n";
+      TimesNs.push_back(Outcome.KernelReplayTimeNs);
+      outs() << TOOL_PREFIX << " Replay time (" << R
+             << "): " << Outcome.KernelReplayTimeNs << " ns\n";
+      if (Outcome.KernelReplayDeviceTimeNs) {
+        DeviceTimesNs.push_back(Outcome.KernelReplayDeviceTimeNs);
+        outs() << TOOL_PREFIX << " Replay device time (" << R
+               << "): " << Outcome.KernelReplayDeviceTimeNs << " ns\n";
+      }
+    }
+    if (DeviceTimesNs.size() == TimesNs.size())
+      TimesNs = std::move(DeviceTimesNs);
+
+    if (IsBatch) {
+      // Report the median replay time of the configuration.
+      llvm::sort(TimesNs);
+      size_t N = TimesNs.size();
+      double MedianNs =
+          N % 2 ? TimesNs[N / 2] : 0.5 * (TimesNs[N / 2 - 1] + TimesNs[N / 2]);
+      outs() << "||ReplayTiming|| duration_seconds: "
+             << format("%.9g", MedianNs / 1.0e9) << "\n";
+    }
+
+    // Measure the kernel energy per launch: with --power-file, by integrating
+    // the board power over a window of back-to-back launches that reuse the
+    // memory of the previous launch (ROCm hwmon); otherwise from the device
+    // energy counter (NVML).
+    if (EnergyMsOpt && !PowerFileOpt.empty()) {
+      SmallVector<uint64_t> Sorted(TimesNs);
+      llvm::sort(Sorted);
+      double MedianMs =
+          Sorted.empty() ? 1.0 : Sorted[Sorted.size() / 2] / 1.0e6;
+      uint64_t Launches = std::min<uint64_t>(
+          1000000,
+          std::max<uint64_t>(
+              1, (uint64_t)std::ceil(EnergyMsOpt / std::max(MedianMs, 1e-3))));
+      PowerIntegratorTy Integrator(PowerFileOpt);
+      Outcome.SkipRestore = true;
+      auto T0 = ClockTy::now();
+      bool Failed = false;
+      for (uint64_t I = 0; I < Launches && !Failed; ++I)
+        Failed = Replay(Config, /*Verify=*/false) != OMP_TGT_SUCCESS;
+      auto T1 = ClockTy::now();
+      Outcome.SkipRestore = false;
+      double Joules = 0;
+      bool Ok = Integrator.finish(T0, T1, Joules);
+      if (Failed)
+        return ReplayErr();
+      double Seconds = std::chrono::duration<double>(T1 - T0).count();
+      if (Ok && Joules > 0)
+        outs() << "||ReplayEnergy|| joules_per_launch: "
+               << format("%.9g", Joules / Launches)
+               << " avg_power_w: " << format("%.6g", Joules / Seconds)
+               << " launches: " << Launches
+               << " window_seconds: " << format("%.6g", Seconds)
+               << " method: power_average\n";
+      else
+        outs() << "||ReplayEnergy|| unavailable\n";
+    } else if (EnergyMsOpt) {
+      // The energy windows do not verify, so keep the verification outcome
+      // of the last timed repetition.
+      const auto Verification = Outcome.Verification;
+      const uint64_t MismatchOffset = Outcome.MismatchOffset;
+      auto Median = [](SmallVector<uint64_t> V) -> double {
+        if (V.empty())
+          return 0;
+        llvm::sort(V);
+        size_t N = V.size();
+        return N % 2 ? V[N / 2] : 0.5 * (V[N / 2 - 1] + V[N / 2]);
+      };
+      const double TimedNs = Median(TimesNs);
+      bool Valid = true;
+      SmallVector<uint64_t> WindowNs;
+      // Replay N times after a first, unmeasured call whose energy reading
+      // starts the window; the last call reads it again. The energy counter is
+      // read only at the two ends, since a read takes milliseconds. With
+      // N == 0, run for EnergyMsOpt.
+      auto Window = [&](bool RestoreOnly, bool SkipRestore, uint64_t &N,
+                        uint64_t &DeltaMJ, double &Seconds) -> bool {
+        Outcome.RestoreOnly = RestoreOnly;
+        Outcome.SkipRestore = SkipRestore;
+        Outcome.ReadEnergy = true;
+        if (Replay(Config, /*Verify=*/false) != OMP_TGT_SUCCESS)
+          return false;
+        Valid &= Outcome.EnergyValid;
+        uint64_t E0 = Outcome.EnergyMilliJoules;
+        Outcome.ReadEnergy = false;
+        auto Start = ClockTy::now();
+        uint64_t Count = 0;
+        auto Step = [&]() {
+          if (Replay(Config, /*Verify=*/false) != OMP_TGT_SUCCESS)
+            return false;
+          if (!RestoreOnly && Outcome.KernelReplayDeviceTimeNs)
+            WindowNs.push_back(Outcome.KernelReplayDeviceTimeNs);
+          return true;
+        };
+        for (; N ? Count + 1 < N
+                 : ClockTy::now() - Start <
+                       std::chrono::milliseconds(EnergyMsOpt);
+             ++Count)
+          if (!Step())
+            return false;
+        Outcome.ReadEnergy = true;
+        if (!Step())
+          return false;
+        ++Count;
+        Seconds = std::chrono::duration<double>(ClockTy::now() - Start).count();
+        Valid &= Outcome.EnergyValid && Outcome.EnergyMilliJoules >= E0;
+        DeltaMJ = Valid ? Outcome.EnergyMilliJoules - E0 : 0;
+        N = Count;
+        return true;
+      };
+      const bool LaunchMode = EnergyModeOpt == "launch";
+      uint64_t Launches = 0, Restores = 0, ReplayMJ = 0, RestoreMJ = 0;
+      double ReplaySeconds = 0, RestoreSeconds = 0;
+      bool Ok = Window(/*RestoreOnly=*/false, /*SkipRestore=*/LaunchMode,
+                       Launches, ReplayMJ, ReplaySeconds);
+      const uint32_t ClockMHz = Outcome.ClockMHz;
+      if (Ok && !LaunchMode) {
+        Restores = Launches;
+        Ok = Window(/*RestoreOnly=*/true, /*SkipRestore=*/false, Restores,
+                    RestoreMJ, RestoreSeconds);
+      }
+      Outcome.RestoreOnly = false;
+      Outcome.SkipRestore = false;
+      Outcome.ReadEnergy = false;
+      Outcome.Verification = Verification;
+      Outcome.MismatchOffset = MismatchOffset;
+      if (!Ok)
+        return ReplayErr();
+      if (Valid && Launches && ReplayMJ) {
+        // The ratio of the window's median kernel time to the timed median
+        // flags kernels whose behavior changes on their own outputs (launch
+        // mode), which makes the energy unrepresentative.
+        double WindowMedianNs = Median(WindowNs);
+        double BusyNs = 0;
+        for (uint64_t T : WindowNs)
+          BusyNs += T;
+        double KernelJ =
+            (double(ReplayMJ) - double(RestoreMJ)) / 1.0e3 / Launches;
+        outs() << "||ReplayEnergy|| joules_per_launch: "
+               << format("%.9g", KernelJ) << " avg_power_w: "
+               << format("%.6g", ReplayMJ / 1.0e3 / ReplaySeconds)
+               << " launches: " << Launches << " window_seconds: "
+               << format("%.6g", ReplaySeconds)
+               << " mode: " << EnergyModeOpt << " time_ratio: "
+               << format("%.6g", TimedNs ? WindowMedianNs / TimedNs : 0.0)
+               << " busy_fraction: "
+               << format("%.6g", BusyNs / 1.0e9 / ReplaySeconds);
+        if (!LaunchMode)
+          outs() << " replay_joules_per_launch: "
+                 << format("%.9g", ReplayMJ / 1.0e3 / Launches)
+                 << " restore_joules_per_launch: "
+                 << format("%.9g", RestoreMJ / 1.0e3 / Launches)
+                 << " restore_seconds: " << format("%.6g", RestoreSeconds);
+        outs() << " sm_clock_mhz: " << ClockMHz << "\n";
+      } else {
+        outs() << "||ReplayEnergy|| unavailable\n";
+      }
+    }
+
+    // Collect hardware metrics in one more replay.
+    if (!MetricsOpt.empty()) {
+      const auto Verification = Outcome.Verification;
+      const uint64_t MismatchOffset = Outcome.MismatchOffset;
+      Outcome.MetricNames.clear();
+      if (MetricsOpt == "default") {
+        for (const char *Name : DefaultMetrics)
+          Outcome.MetricNames.push_back(Name);
+      } else {
+        SmallVector<StringRef> Names;
+        StringRef(MetricsOpt).split(Names, ',', -1, /*KeepEmpty=*/false);
+        for (StringRef Name : Names)
+          Outcome.MetricNames.push_back(Name.trim().str());
+      }
+      int Rc = Replay(Config, /*Verify=*/false);
+      if (Rc == OMP_TGT_SUCCESS && Outcome.MetricsValid)
+        for (size_t I = 0; I < Outcome.MetricNames.size(); ++I)
+          outs() << "||NVMetric|| " << Outcome.MetricNames[I] << ": "
+                 << format("%.9g", Outcome.MetricValues[I]) << "\n";
+      else if (Rc == OMP_TGT_SUCCESS)
+        outs() << "||NVMetric|| unavailable\n";
+      Outcome.MetricNames.clear();
+      Outcome.Verification = Verification;
+      Outcome.MismatchOffset = MismatchOffset;
+      if (Rc != OMP_TGT_SUCCESS)
+        return ReplayErr();
+    }
+
+    // Check the verification of the last repetition if requested.
+    if (VerifyOpt) {
+      if (Outcome.Verification != VerificationTy::Match) {
+        Error Err =
+            Outcome.Verification == VerificationTy::None
+                ? createErr("the replay device memory was not verified")
+                : createErr("replay device memory failed to verify (first "
+                            "difference at offset %" PRIu64 ")",
+                            Outcome.MismatchOffset);
+        if (auto Err2 = HandleConfigError(std::move(Err)))
+          return Err2;
+        continue;
+      }
+
+      // The verification was successful.
+      outs() << TOOL_PREFIX << " Replay done, device memory verified\n";
+    } else {
+      outs() << TOOL_PREFIX << " Replay done, verification skipped\n";
+    }
+    outs().flush();
   }
+
+  if (NumFailed)
+    return createErr("%" PRIu32 " of %zu batch configurations failed",
+                     NumFailed, Configs.size());
   return Error::success();
 }
 
