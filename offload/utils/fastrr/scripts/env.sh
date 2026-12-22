@@ -41,6 +41,9 @@ LLVM_SRC=$(cd "$FASTRR/../../.." && pwd)
 : "${FASTRR_CC:=/usr/bin/gcc-12}"
 : "${FASTRR_CXX:=/usr/bin/g++-12}"
 : "${FASTRR_JOBS:=32}"
+# GCC installation for clang when its newest one lacks C++ headers (e.g.
+# /usr/lib/gcc/x86_64-linux-gnu/13 on Ubuntu 24.04 with gcc-14 libraries only).
+: "${FASTRR_GCC_INSTALL_DIR:=}"
 # NVIDIA architecture of the applications and of the tuner's llc and ptxas: sm_75 on the T4s of
 # the paper, sm_80 on an A100. FASTRR_AMD_ARCH is its AMD counterpart.
 : "${FASTRR_NV_ARCH:=sm_75}"
@@ -57,7 +60,7 @@ export FASTRR LLVM_SRC FASTRR_EXP FASTRR_REC FASTRR_STAGE2_BUILD FASTRR_STAGE1_S
   FASTRR_STAGE1_BUILD FASTRR_ENERGY_BUILD FASTRR_NVMETRICS FASTRR_ZSTD FASTRR_HECBENCH FASTRR_POOL FASTRR_PYLIB FASTRR_SIM \
   FASTRR_FIGURES FASTRR_SIF FASTRR_BINDS FASTRR_ROCM \
   FASTRR_TARGET FASTRR_VISIBLE FASTRR_AMD_ARCH FASTRR_PYTHON FASTRR_ROCM_DEVICE_LIBS \
-  FASTRR_CC FASTRR_CXX FASTRR_JOBS FASTRR_NV_ARCH FASTRR_NATIVE
+  FASTRR_CC FASTRR_CXX FASTRR_JOBS FASTRR_NV_ARCH FASTRR_NATIVE FASTRR_GCC_INSTALL_DIR
 
 # Prefix of a command in the container, and of a Python job of this directory (job.sh).
 # On AMD the jobs run natively (the shell must be in the render group).

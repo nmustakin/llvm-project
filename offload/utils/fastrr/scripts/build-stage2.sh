@@ -19,6 +19,12 @@ if [ ! -f $B/CMakeCache.txt ]; then
     -DLLVM_ENABLE_ZSTD=FORCE_ON -Dzstd_DIR=$FASTRR_ZSTD/lib/cmake/zstd \
     -DLIBOMPTARGET_ENABLE_DEBUG=ON || { echo 1 > $X/stage2.exit; exit 1; }
 fi
+# Hosts whose newest GCC lacks its C++ headers (Ubuntu 24.04 with gcc-14 runtime libraries only):
+# clang.cfg and clang++.cfg next to clang select FASTRR_GCC_INSTALL_DIR for every compile.
+if [ -n "$FASTRR_GCC_INSTALL_DIR" ]; then
+  mkdir -p $B/bin
+  for d in clang clang++; do echo "--gcc-install-dir=$FASTRR_GCC_INSTALL_DIR" > $B/bin/$d.cfg; done
+fi
 CMAKE_PREFIX_PATH=$FASTRR_ZSTD nice -n 19 make -C $B -j$FASTRR_JOBS
 rc=$?
 echo "$rc" > $X/stage2.exit
