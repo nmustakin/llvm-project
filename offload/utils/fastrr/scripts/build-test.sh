@@ -11,11 +11,11 @@ case $st in
 esac
 echo "start $(date -Is) $st"
 if [ "$FASTRR_TARGET" = amdgpu ]; then
-  CMAKE_PREFIX_PATH=$FASTRR_ZSTD:$FASTRR_ROCM nice -n 19 ninja -C $B -j32 > $X/$st-make.log 2>&1
+  CMAKE_PREFIX_PATH=$FASTRR_ZSTD:$FASTRR_ROCM nice -n 19 ninja -C $B -j$FASTRR_JOBS > $X/$st-make.log 2>&1
   CFGS="amdgpu-amd-amdhsa amdgpu-amd-amdhsa-LTO"
   export LD_LIBRARY_PATH=$FASTRR_ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} ROCM_PATH=$FASTRR_ROCM
 else
-  CMAKE_PREFIX_PATH=$FASTRR_ZSTD nice -n 19 make -C $B -j32 > $X/$st-make.log 2>&1
+  CMAKE_PREFIX_PATH=$FASTRR_ZSTD nice -n 19 make -C $B -j$FASTRR_JOBS > $X/$st-make.log 2>&1
   CFGS="nvptx64-nvidia-cuda nvptx64-nvidia-cuda-LTO"
 fi
 rc=$?; echo "build rc=$rc"

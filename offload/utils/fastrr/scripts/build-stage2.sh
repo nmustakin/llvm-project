@@ -8,7 +8,7 @@ B=$FASTRR_STAGE2_BUILD
 echo "start $(date -Is) src=$(git -C $SRC rev-parse HEAD)"
 set -o pipefail
 if [ ! -f $B/CMakeCache.txt ]; then
-  CC=/usr/bin/gcc-12 CXX=/usr/bin/g++-12 cmake -S $SRC/llvm -B $B \
+  CMAKE_PREFIX_PATH=$FASTRR_ZSTD CC=$FASTRR_CC CXX=$FASTRR_CXX cmake -S $SRC/llvm -B $B \
     -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
     -DLLVM_ENABLE_PROJECTS="clang;lld" \
     -DLLVM_ENABLE_RUNTIMES="openmp;offload" \
@@ -19,7 +19,7 @@ if [ ! -f $B/CMakeCache.txt ]; then
     -DLLVM_ENABLE_ZSTD=FORCE_ON -Dzstd_DIR=$FASTRR_ZSTD/lib/cmake/zstd \
     -DLIBOMPTARGET_ENABLE_DEBUG=ON || { echo 1 > $X/stage2.exit; exit 1; }
 fi
-CMAKE_PREFIX_PATH=$FASTRR_ZSTD nice -n 19 make -C $B -j40
+CMAKE_PREFIX_PATH=$FASTRR_ZSTD nice -n 19 make -C $B -j$FASTRR_JOBS
 rc=$?
 echo "$rc" > $X/stage2.exit
 echo "end $(date -Is) rc=$rc"

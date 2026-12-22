@@ -33,7 +33,7 @@ echo "start $(date -Is) src=$(git -C $SRC rev-parse HEAD) rocm=$FASTRR_ROCM"
 set -o pipefail
 export CMAKE_PREFIX_PATH="$FASTRR_ZSTD:$FASTRR_ROCM"
 if [ ! -f $B/CMakeCache.txt ]; then
-  CC=/usr/bin/gcc-12 CXX=/usr/bin/g++-12 cmake -S $SRC/llvm -B $B -G Ninja \
+  CMAKE_PREFIX_PATH=$FASTRR_ZSTD CC=$FASTRR_CC CXX=$FASTRR_CXX cmake -S $SRC/llvm -B $B -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
     -DLLVM_ENABLE_PROJECTS="clang;lld" \
     -DLLVM_ENABLE_RUNTIMES="openmp;offload" \

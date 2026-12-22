@@ -54,7 +54,8 @@ if TARGET not in ('nvptx', 'amdgpu'):
     raise SystemExit(f'FASTRR_TARGET must be nvptx or amdgpu, not {TARGET}')
 CUDA = os.environ.get('CUDA_HOME', '/usr/local/cuda')
 ROCM = os.environ.get('FASTRR_ROCM', os.environ.get('ROCM_PATH', '/opt/rocm'))
-ARCH = 'sm_75' if TARGET == 'nvptx' else os.environ.get('FASTRR_AMD_ARCH', 'gfx906')
+ARCH = (os.environ.get('FASTRR_NV_ARCH', 'sm_75') if TARGET == 'nvptx'
+        else os.environ.get('FASTRR_AMD_ARCH', 'gfx906'))
 if TARGET == 'amdgpu':
     # Device.AMDGPU queries the agents with $ROCM_PATH/bin/rocminfo.
     os.environ['ROCM_PATH'] = ROCM

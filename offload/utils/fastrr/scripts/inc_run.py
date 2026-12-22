@@ -22,7 +22,8 @@ from paths import FASTRR, X  # noqa: E402
 sys.path.insert(0, FASTRR)
 from RRUtil import Upstream  # noqa: E402
 from RRUtil.DataBase import DB  # noqa: E402
-from RRUtil.Search import theoretical_blocks_per_sm, SM_COUNT  # noqa: E402
+from RRUtil import Search  # noqa: E402
+from RRUtil.Search import theoretical_blocks_per_sm  # noqa: E402
 
 SCENARIO = dict(MaxThreads=True, MinTeams=True, NumTeams=True, NumThreads=True)
 COLS = ['kid', 'app', 'line', 'klass', 'MaxThreads', 'MinTeams', 'NumThreads', 'NumTeams', 'trip',
@@ -44,7 +45,7 @@ def store_rows(trace, table, app, line, trip):
         mt, mn, nt, teams = c['MaxThreads'], c['MinTeams'], c['NumThreads'], c['NumTeams']
         regs, spill = table[f'{mt},{mn}']
         blocks = theoretical_blocks_per_sm(regs, nt)
-        waves = teams / max(1, SM_COUNT * blocks)
+        waves = teams / max(1, Search.LIMITS.sm_count * blocks)
         rows.append(dict(kid=f'{app}-{line}', app=app, line=line, klass='none', MaxThreads=mt,
                          MinTeams=mn, NumThreads=nt, NumTeams=teams, trip=trip,
                          teams_frac=teams * nt / trip, speedup=sp, regs=regs, spill=spill,

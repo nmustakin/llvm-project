@@ -6,10 +6,13 @@
 tag=$1; g=$2; st=$3; script=$4; shift 4
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 X=$FASTRR_EXP
-# GCC 12 as gcc/g++ (as update-gcc.sh of openmp-rr does).
-mkdir -p /tmp/gcc12-bin
-ln -sf "$(command -v gcc-12)" /tmp/gcc12-bin/gcc; ln -sf "$(command -v g++-12)" /tmp/gcc12-bin/g++
-export PATH="/tmp/gcc12-bin:$PATH"
+# The host compilers of env.sh (FASTRR_CC, FASTRR_CXX; GCC 12 in rr_current.sif) as gcc/g++, as
+# update-gcc.sh of openmp-rr does.
+if [ -x "$FASTRR_CC" ] && [ -x "$FASTRR_CXX" ]; then
+  mkdir -p /tmp/fastrr-cc-$USER
+  ln -sf "$FASTRR_CC" /tmp/fastrr-cc-$USER/gcc; ln -sf "$FASTRR_CXX" /tmp/fastrr-cc-$USER/g++
+  export PATH="/tmp/fastrr-cc-$USER:$PATH"
+fi
 export PYTHONPATH=$FASTRR_PYLIB${PYTHONPATH:+:$PYTHONPATH}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID $FASTRR_VISIBLE=$g RR_TIMING_TRIES=2 RR_RANK_CACHE=$X/rank-cache
 case $st in

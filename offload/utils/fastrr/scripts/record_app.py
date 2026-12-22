@@ -24,7 +24,8 @@ from paths import FASTRR, X, REC, BUILDS, HEC
 sys.path.insert(0, FASTRR)
 from RRUtil import Upstream  # noqa: E402
 RR = f'{FASTRR}/benchmarks'
-# Offload flags of the target (FASTRR_TARGET): nvptx64 sm_75 or amdgcn-amd-amdhsa gfx906.
+# Offload flags of the target (FASTRR_TARGET): nvptx64 with FASTRR_NV_ARCH (sm_75 on the T4) or
+# amdgcn-amd-amdhsa with FASTRR_AMD_ARCH (gfx906).
 FLAGS = Upstream.OFFLOAD_FLAGS
 # name: (source dirs to copy, build command, run command). The inputs are the
 # paper's (the benchmark modules under RR/benchmarks); LULESH runs 5 iterations,
@@ -52,7 +53,7 @@ HECBENCH = {
 }
 for name, (args, extra) in HECBENCH.items():
     dirs = [f'{HEC}/{name}-omp', f'{HEC}/include'] + [f'{HEC}/{d}' for d in extra]
-    APPS[name] = (dirs, 'make -f Makefile.rr -j16', './' + args)
+    APPS[name] = (dirs, f'make -f Makefile.rr ARCH={Upstream.ARCH} -j16', './' + args)
 # Second inputs of the input study (RR/benchmarks/inputs): name: (source app, run arguments).
 SECOND = {'s3d-s3': ('s3d', 'main -q -n 2 -s 3'),
           'su3-l24': ('su3', 'main -i 10 -l 24 -t 128 -v 3 -w 1'),
@@ -61,13 +62,16 @@ SECOND = {'s3d-s3': ('s3d', 'main -q -n 2 -s 3'),
 for name, (src, args) in SECOND.items():
     APPS[name] = (APPS[src][0], APPS[src][1], './' + args)
 APPS['miniWeather-1600'] = ([f'{HEC}/miniWeather-omp-1600', f'{HEC}/include', f'{HEC}/miniWeather-cuda'],
-                            'make -f Makefile.rr -j16', './main')
+                            f'make -f Makefile.rr ARCH={Upstream.ARCH} -j16', './main')
 APPS['minife-150'] = (APPS['minife'][0], APPS['minife'][1], './miniFE.x -nx 150 -ny 150 -nz 150')
 # The bulk HeCBench applications of the transfer study (h-<name>; bulk_registry.py).
 _BULK = Path(FASTRR, 'data', 'bulk_hecbench.json')
 if _BULK.exists():
     for _name, _b in json.loads(_BULK.read_text()).items():
-        APPS.setdefault(_name, (_b['dirs'], _b['build'], _b['run']))
+        # The architecture overrides the Makefile.rr's ARCH, as for the applications above.
+        _build = _b['build'].replace('make -f Makefile.rr -j16',
+                                     f'make -f Makefile.rr ARCH={Upstream.ARCH} -j16')
+        APPS.setdefault(_name, (_b['dirs'], _build, _b['run']))
 
 
 def accept_exit(app, rc, out):

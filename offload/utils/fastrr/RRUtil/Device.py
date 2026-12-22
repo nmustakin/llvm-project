@@ -51,7 +51,7 @@ class NVIDIA(metaclass=DeviceSingleton):
         self.drv = drv
         self.StageDir = StageDir
         self.NumDevices = self.drv.Device.count()
-        self.Arch = 'sm_75'
+        self.Arch = os.environ.get('FASTRR_NV_ARCH', 'sm_75')
         self.Target = 'nvptx64'
         if device < self.NumDevices:
             gpuDevice = self.drv.Device(device)
@@ -66,6 +66,11 @@ class NVIDIA(metaclass=DeviceSingleton):
             self.RegFileSizeSMP = float(gpuDevice.MAX_REGISTERS_PER_MULTIPROCESSOR)
             self.MaxRegBlock = float(gpuDevice.MAX_REGISTERS_PER_BLOCK)
             self.MaxThreadBlockSize = float(gpuDevice.MAX_THREADS_PER_BLOCK)
+            self.SMs = float(gpuDevice.MULTIPROCESSOR_COUNT)
+            self.MaxBlocksSMP = float(gpuDevice.MAX_BLOCKS_PER_MULTIPROCESSOR)
+            cc = 'sm_%d%d' % gpuDevice.compute_capability()
+            if cc != self.Arch:
+                print(f'warning: GPU {device} is {cc}, but FASTRR_NV_ARCH is {self.Arch}')
             #self._profile = 'nvprof --print-gpu-trace --normalized-time-unit ns --csv --log-file {output} {executable}'
             self._profile = '{executable}'
             self._env = ''
@@ -239,10 +244,10 @@ class NVIDIA(metaclass=DeviceSingleton):
         #print(opt_cmd)
         execute_command(opt_cmd, capture_output=True, shell=True)
 
-        llc_cmd= ' '.join(['llc','-mcpu=sm_75','-mattr=+ptx76', '-O3', f'-o {HashName}.llc.out', f'{HashName}.opt.out'])
+        llc_cmd= ' '.join(['llc',f'-mcpu={self.Arch}','-mattr=+ptx76', '-O3', f'-o {HashName}.llc.out', f'{HashName}.opt.out'])
         #print(llc_cmd)
         llc_ps = execute_command(llc_cmd, capture_output=True, shell=True)
-        ptxas_cmd = ['ptxas', '-v', '--gpu-name', 'sm_75', '-O3', '--warn-on-spills',
+        ptxas_cmd = ['ptxas', '-v', '--gpu-name', self.Arch, '-O3', '--warn-on-spills',
              f'{HashName}.llc.out', '-o', f'{HashName}.image']
         if not isinstance(numRegs, type(None)):
             ptxas_cmd.append(f'-maxrregcount {numRegs}')

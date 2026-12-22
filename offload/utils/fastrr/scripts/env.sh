@@ -37,6 +37,15 @@ LLVM_SRC=$(cd "$FASTRR/../../.." && pwd)
 
 # Python 3.10 or later with the packages of requirements.txt.
 : "${FASTRR_PYTHON:=python3}"
+# Host compilers of the LLVM builds and of the applications' host code, and make parallelism.
+: "${FASTRR_CC:=/usr/bin/gcc-12}"
+: "${FASTRR_CXX:=/usr/bin/g++-12}"
+: "${FASTRR_JOBS:=32}"
+# NVIDIA architecture of the applications and of the tuner's llc and ptxas: sm_75 on the T4s of
+# the paper, sm_80 on an A100. FASTRR_AMD_ARCH is its AMD counterpart.
+: "${FASTRR_NV_ARCH:=sm_75}"
+# 1: run NVIDIA jobs natively, without rr_current.sif (AMD jobs always run natively).
+: "${FASTRR_NATIVE:=0}"
 # Offload target: nvptx (NVIDIA, the paper's T4s) or amdgpu (AMD; native, no container).
 : "${FASTRR_TARGET:=nvptx}"
 case $FASTRR_TARGET in
@@ -47,11 +56,12 @@ esac
 export FASTRR LLVM_SRC FASTRR_EXP FASTRR_REC FASTRR_STAGE2_BUILD FASTRR_STAGE1_SRC \
   FASTRR_STAGE1_BUILD FASTRR_ENERGY_BUILD FASTRR_NVMETRICS FASTRR_ZSTD FASTRR_HECBENCH FASTRR_POOL FASTRR_PYLIB FASTRR_SIM \
   FASTRR_FIGURES FASTRR_SIF FASTRR_BINDS FASTRR_ROCM \
-  FASTRR_TARGET FASTRR_VISIBLE FASTRR_AMD_ARCH FASTRR_PYTHON FASTRR_ROCM_DEVICE_LIBS
+  FASTRR_TARGET FASTRR_VISIBLE FASTRR_AMD_ARCH FASTRR_PYTHON FASTRR_ROCM_DEVICE_LIBS \
+  FASTRR_CC FASTRR_CXX FASTRR_JOBS FASTRR_NV_ARCH FASTRR_NATIVE
 
 # Prefix of a command in the container, and of a Python job of this directory (job.sh).
 # On AMD the jobs run natively (the shell must be in the render group).
-if [ "$FASTRR_TARGET" = amdgpu ]; then
+if [ "$FASTRR_TARGET" = amdgpu ] || [ "$FASTRR_NATIVE" = 1 ]; then
   FASTRR_RUN=""
 else
   FASTRR_RUN="apptainer exec --nv $FASTRR_BINDS $FASTRR_SIF"

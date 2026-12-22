@@ -94,7 +94,8 @@ class OptunaSearcher:
         self.study.tell(trial, result[0] if len(result) == 1 else result)
 
 
-# T4 / sm_75 limits for compile-time features.
+# Defaults of the compile-time features: the T4 (sm_75). set_device() replaces them with the
+# limits of the tuner's GPU; REG_UNIT (register allocation per warp) is 256 from sm_50 to sm_90.
 SM_COUNT, SM_THREADS, SM_BLOCKS, SM_REGS, REG_UNIT, WARP = 40, 1024, 16, 65536, 256, 32
 MAX_REGS_PER_BLOCK = 65536
 
@@ -104,6 +105,7 @@ class DeviceLimits:
     Defaults are the T4; set_device() takes them from the tuner's device."""
     vendor = 'nvidia'
     sm_count, sm_threads, warp, max_block = SM_COUNT, SM_THREADS, WARP, 1024
+    sm_blocks, sm_regs = SM_BLOCKS, SM_REGS
     # Upper bound of MinTeams (blocks per SM / work-groups per CU).
     max_blocks = 32
 
@@ -172,6 +174,10 @@ def set_device(prof):
         limits.vendor = 'amd'
         limits.sm_count = int(prof.CUs)
         limits.waves_per_cu = int(prof.MaxWavesPerCU)
+    else:
+        limits.sm_count = int(getattr(prof, 'SMs', SM_COUNT))
+        limits.sm_blocks = int(getattr(prof, 'MaxBlocksSMP', SM_BLOCKS))
+        limits.sm_regs = int(getattr(prof, 'RegFileSizeSMP', SM_REGS))
     limits.sm_threads = int(prof.ThreadsSMP)
     limits.warp = int(prof.WarpSize)
     limits.max_block = int(prof.MaxThreadBlockSize)
@@ -193,10 +199,11 @@ def _amd_blocks_per_cu(vgprs, block):
 def theoretical_blocks_per_sm(regs, block):
     if LIMITS.vendor == 'amd':
         return _amd_blocks_per_cu(regs, block)
-    warps = int(math.ceil(block / WARP))
-    regs_per_warp = int(math.ceil(max(regs, 1) * WARP / REG_UNIT) * REG_UNIT)
-    return max(0, min(SM_THREADS // (warps * WARP), (SM_REGS // regs_per_warp) // warps,
-                      SM_BLOCKS))
+    warp = LIMITS.warp
+    warps = int(math.ceil(block / warp))
+    regs_per_warp = int(math.ceil(max(regs, 1) * warp / REG_UNIT) * REG_UNIT)
+    return max(0, min(LIMITS.sm_threads // (warps * warp), (LIMITS.sm_regs // regs_per_warp) // warps,
+                      LIMITS.sm_blocks))
 
 
 def compile_features(config, table, trip_count):
@@ -543,7 +550,7 @@ class TransferModelSearcher:
                     per_sm = max(1, theoretical_blocks_per_sm(regs, nt))
                     top = int(math.ceil(trip_count / nt))
                     teams_list += [t for k in range(1, 17)
-                                   for t in (k * SM_COUNT, k * SM_COUNT * per_sm) if t <= top]
+                                   for t in (k * LIMITS.sm_count, k * LIMITS.sm_count * per_sm) if t <= top]
                 for teams in teams_list:
                     cfg = dict(MaxThreads=mt, MinTeams=mn, NumThreads=nt, NumTeams=teams)
                     f, invalid = compile_features(cfg, table, trip_count)
@@ -917,9 +924,9 @@ class RankTransferSearcher(TransferModelSearcher):
         pick = list(idx[np.argsort(-acq[idx])[:n]])
         if self.low_teams and not self.own_y:
             # One best-ranked candidate per range of team counts up to one per SM (the
-            # rankers otherwise favour counts just below SM_COUNT).
+            # rankers otherwise favour counts just below the number of SMs).
             teams = self.cand.NumTeams.values[idx]
-            edges = SM_COUNT * np.arange(self.low_teams + 1) / self.low_teams
+            edges = LIMITS.sm_count * np.arange(self.low_teams + 1) / self.low_teams
             low = []
             for lo, hi in zip(edges[:-1], edges[1:]):
                 b = idx[(teams > lo) & (teams <= hi)]
