@@ -58,8 +58,8 @@ def main():
         rows = []
         for (regs, spill), (mt, mn) in sorted(reps.items()):
             cfgs, seen = [], set()
-            step = kernel.Profiler.WarpSize
-            for nt in range(step, mt + 1, step):
+            step = int(kernel.Profiler.WarpSize)
+            for nt in range(step, int(mt) + 1, step):
                 if not kernel.Profiler.blockFits(regs, nt):
                     continue
                 for fr in FRACS:
