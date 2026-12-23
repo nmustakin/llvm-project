@@ -49,7 +49,8 @@ def store_rows(trace, table, app, line, trip):
         rows.append(dict(kid=f'{app}-{line}', app=app, line=line, klass='none', MaxThreads=mt,
                          MinTeams=mn, NumThreads=nt, NumTeams=teams, trip=trip,
                          teams_frac=teams * nt / trip, speedup=sp, regs=regs, spill=spill,
-                         occ=blocks * np.ceil(nt / 32) * 32 / 1024, waves=waves,
+                         occ=blocks * np.ceil(nt / Search.LIMITS.warp) * Search.LIMITS.warp
+                         / Search.LIMITS.sm_threads, waves=waves,
                          tail=waves / np.ceil(waves) if waves > 0 else 0.0))
     return rows
 
@@ -59,7 +60,11 @@ def run_app(args, lane, pos, app, store, device):
     n_store = store.kid.nunique() if len(store) else 0
     mode = 'model' if n_store >= 1 else 'cold'
     new_rows = []
-    for line in sorted(int(x) for x in registry):
+    lines = sorted(int(x) for x in registry)
+    if args.kept:   # only the kernels tuned on this GPU (app line per row)
+        kept = {tuple(r.split()) for r in Path(args.kept).read_text().splitlines() if r.strip()}
+        lines = [l for l in lines if (app, str(l)) in kept]
+    for line in lines:
         kdir = lane / f'{pos:02d}-{app}' / f'l{line}'
         stem = Upstream.stage(registry[str(line)], kdir / 'work')
         os.chdir(kdir / 'work')
@@ -129,6 +134,8 @@ def main():
     ap.add_argument('--lane', type=int, required=True)
     ap.add_argument('--order', required=True)
     ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--kept', help='file of the kernels to tune (app line per row); '
+                    'default: every kernel of the registry')
     args = ap.parse_args()
     args.seed = args.lane % 3 if args.seed is None else args.seed
     device = Upstream.get_device(0)
