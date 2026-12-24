@@ -18,10 +18,10 @@ APPS="xsbench rsbench simplemoc su3 haccmk amgmk minisweep miniWeather sw4ck s3d
 SUMMARY="lulesh 649|lulesh 844|lulesh 1201|minife 290|minife 521"
 mkdir -p $L $X/exit
 phase() {   # phase <name> <command...>: run unless done; stop the chain on failure
-  local p=$1; shift
-  if [ "$(cat $X/exit/single-$p.txt 2>/dev/null)" = 0 ]; then echo "$(date -Is) $p: done before"; return; fi
-  echo "$(date -Is) $p: start"; "$@"; local rc=$?
-  echo $rc > $X/exit/single-$p.txt; echo "$(date -Is) $p: rc=$rc"
+  local _phase=$1; shift
+  if [ "$(cat $X/exit/single-$_phase.txt 2>/dev/null)" = 0 ]; then echo "$(date -Is) $_phase: done before"; return; fi
+  echo "$(date -Is) $_phase: start"; "$@"; local rc=$?
+  echo $rc > $X/exit/single-$_phase.txt; echo "$(date -Is) $_phase: rc=$rc"
   [ $rc = 0 ] || exit $rc
 }
 # Timed jobs need the GPU to themselves: others() lists the processes of other users on it, a
@@ -104,7 +104,7 @@ pool() { py $FASTRR/scripts/make_pool.py --grids $X/grids --out $FASTRR_POOL > $
 refs() {
   local fails=0
   for a in $(apps); do
-    case $a in lulesh|minife) p=loko ;; *) p=loao ;; esac
+    local p; case $a in lulesh|minife) p=loko ;; *) p=loao ;; esac
     wait_free; local t0=$(date +%s)
     $JOB ref-$a $G $st run_tuner.py --stage $st --app $a --lines $(by_app $a) --pool $p \
       --methods final-wave,tpe-batch-nocls --out $X/$st/runs --validation-name validation-ref.csv \

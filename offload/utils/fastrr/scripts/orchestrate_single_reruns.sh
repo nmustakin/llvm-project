@@ -18,10 +18,10 @@ G=${1:-0}; X=$FASTRR_EXP; st=stage2; L=$X/reruns/logs
 FIVE_L=649,844,1201; FIVE_M=290,521
 mkdir -p $L $X/exit $X/single
 phase() {
-  local p=$1; shift
-  if [ "$(cat $X/exit/rerun-$p.txt 2>/dev/null)" = 0 ]; then echo "$(date -Is) $p: done before"; return; fi
-  echo "$(date -Is) $p: start"; "$@"; local rc=$?
-  echo $rc > $X/exit/rerun-$p.txt; echo "$(date -Is) $p: rc=$rc"
+  local _phase=$1; shift
+  if [ "$(cat $X/exit/rerun-$_phase.txt 2>/dev/null)" = 0 ]; then echo "$(date -Is) $_phase: done before"; return; fi
+  echo "$(date -Is) $_phase: start"; "$@"; local rc=$?
+  echo $rc > $X/exit/rerun-$_phase.txt; echo "$(date -Is) $_phase: rc=$rc"
 }
 others() {
   nvidia-smi -i $G --query-compute-apps=pid --format=csv,noheader 2>/dev/null | while read -r p; do
